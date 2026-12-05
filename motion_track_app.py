@@ -1,4 +1,4 @@
-import os, sys, cv2, math, threading, subprocess, tempfile, numpy as np
+import os, re, sys, cv2, math, time, shutil, threading, subprocess, tempfile, numpy as np
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageTk, ImageDraw
@@ -29,6 +29,22 @@ def safe_box(box,fw,fh):
     x=max(0,min(fw-2,x)); y=max(0,min(fh-2,y))
     w=max(2,min(fw-x,w)); h=max(2,min(fh-y,h))
     return x,y,w,h
+
+def next_output_name(folder, base='tracking', ext='.mp4'):
+    """Return the next non-colliding filename (e.g. tracking.mp4, tracking2.mp4, ...)."""
+    folder=folder or '.'
+    candidate=f'{base}{ext}'
+    if not os.path.exists(os.path.join(folder,candidate)):
+        return candidate
+    m=re.match(r'^(.*?)(\d+)$',base)
+    if m and m.group(1):
+        stem,n=m.group(1),int(m.group(2))+1
+    else:
+        stem=f'{base}_' if base.isdigit() else base
+        n=2
+    while os.path.exists(os.path.join(folder,f'{stem}{n}{ext}')):
+        n+=1
+    return f'{stem}{n}{ext}'
 
 def color_signature(frame,box):
     x,y,w,h=safe_box(box,frame.shape[1],frame.shape[0])
@@ -128,13 +144,18 @@ class OpticalFlowBoxTracker:
 
 class MotionTrackApp:
     def __init__(self, root, source=None):
-        self.root=root; root.title(TITLE); root.geometry('1400x820'); root.minsize(1050,650)
+        self.root=root; root.title(TITLE)
+        sw=root.winfo_screenwidth(); sh=root.winfo_screenheight()
+        w=min(1320,max(960,sw-32)); h=min(760,max(560,sh-76))
+        root.geometry(f'{w}x{h}+{(sw-w)//2}+{max(0,(sh-h)//2-16)}')
+        root.minsize(min(960,sw-20),min(540,sh-60))
         self.cap=None; self.path=''; self.frame=None; self.photo=None; self.roi=None; self.cover_rois=[]; self.drag=None
-        self.fps=30; self.total=0; self.pos=0; self.playing=False; self.busy=False; self.scale=1; self.offset=(0,0)
+        self.fps=30; self.total=0; self.pos=0; self.playing=False; self.busy=False; self.cancel_flag=False; self.worker_done=''; self.progress_msg=''; self.progress_pct=0.0; self.save_dir=None; self.save_base='tracking'; self.scale=1; self.offset=(0,0)
         self.status=tk.StringVar(value='Mở video, chọn thời điểm có người rõ, rồi kéo chuột khoanh người đó.')
         self.selection_mode=tk.StringVar(value='Bám theo người'); self.icon_choice=tk.StringVar(value='Mặt cười')
         self.show_percent=tk.BooleanVar(value=False); self.percent_value=tk.StringVar(value='75'); self.percent_corner=tk.StringVar(value='Trên phải')
         self._ui()
+        root.protocol('WM_DELETE_WINDOW',self.on_close)
         if source and os.path.isfile(source): self.open_video(source)
 
     def _ui(self):
@@ -150,7 +171,7 @@ class MotionTrackApp:
         self.smooth=tk.DoubleVar(value=.82); tk.Scale(bar,from_=.2,to=.97,resolution=.01,orient='horizontal',length=120,variable=self.smooth,bg='#22262b',fg='white',highlightthickness=0).pack(side='left')
         tk.Label(bar,text='Giây',fg='white',bg='#22262b').pack(side='left',padx=(12,4))
         self.duration=tk.StringVar(value='10'); tk.Entry(bar,textvariable=self.duration,width=5).pack(side='left')
-        tk.Button(bar,text='Xuất clip',command=self.export,bg='#00aeb8',fg='white',relief='flat',padx=16,pady=7).pack(side='right',padx=4)
+        self.export_btn=tk.Button(bar,text='Xuất clip',command=self.export,bg='#00aeb8',fg='white',relief='flat',padx=16,pady=7); self.export_btn.pack(side='right',padx=4)
         coverbar=tk.Frame(self.root,bg='#1b1e23',padx=12,pady=6); coverbar.pack(fill='x')
         tk.Label(coverbar,text='Khi kéo chọn:',fg='white',bg='#1b1e23').pack(side='left',padx=(0,6))
         ttk.Combobox(coverbar,textvariable=self.selection_mode,state='readonly',width=18,values=['Bám theo người','Che & loại trừ']).pack(side='left')
@@ -167,11 +188,15 @@ class MotionTrackApp:
         percent_position=ttk.Combobox(percentbar,textvariable=self.percent_corner,state='readonly',width=13,values=['Trên trái','Trên phải','Dưới trái','Dưới phải']); percent_position.pack(side='left')
         percent_position.bind('<<ComboboxSelected>>',lambda e:self.show_frame())
         tk.Label(percentbar,text='Thanh hiển thị cố định trong góc video xuất.',fg='#aeb9c2',bg='#202329',anchor='w').pack(side='left',padx=12)
-        self.canvas=tk.Canvas(self.root,bg='#090a0c',highlightthickness=0,cursor='crosshair'); self.canvas.pack(fill='both',expand=True,padx=10,pady=(10,4))
-        self.canvas.bind('<ButtonPress-1>',self.down); self.canvas.bind('<B1-Motion>',self.move); self.canvas.bind('<ButtonRelease-1>',self.up); self.canvas.bind('<Configure>',lambda e:self.show_frame())
-        bottom=tk.Frame(self.root,bg='#17191d',padx=10,pady=7); bottom.pack(fill='x')
+        bottom=tk.Frame(self.root,bg='#17191d',padx=10,pady=6); bottom.pack(side='bottom',fill='x')
         self.seek=tk.Scale(bottom,from_=0,to=100,orient='horizontal',showvalue=False,command=self.seek_to,bg='#17191d',fg='white',highlightthickness=0); self.seek.pack(fill='x')
-        tk.Label(bottom,textvariable=self.status,anchor='w',fg='#d8dce0',bg='#17191d').pack(fill='x')
+        prog_row=tk.Frame(bottom,bg='#17191d'); prog_row.pack(fill='x',pady=(4,0))
+        tk.Label(prog_row,textvariable=self.status,anchor='w',fg='#d8dce0',bg='#17191d').pack(side='left',fill='x',expand=True)
+        self.progress_bar=tk.Canvas(prog_row,width=260,height=20,bg='#2a2f36',highlightthickness=1,highlightbackground='#3c424c'); self.progress_bar.pack(side='right',padx=(10,0))
+        self.progress_bar.bind('<Configure>',lambda e:self._draw_progress(self.progress_pct))
+        self._draw_progress(0.0)
+        self.canvas=tk.Canvas(self.root,bg='#090a0c',highlightthickness=0,cursor='crosshair'); self.canvas.pack(fill='both',expand=True,padx=10,pady=(8,4))
+        self.canvas.bind('<ButtonPress-1>',self.down); self.canvas.bind('<B1-Motion>',self.move); self.canvas.bind('<ButtonRelease-1>',self.up); self.canvas.bind('<Configure>',lambda e:self.show_frame())
 
     def choose(self):
         p=filedialog.askopenfilename(title='Chọn video',filetypes=[('Video','*.mp4 *.mov *.mkv *.avi'),('Tất cả','*.*')])
@@ -250,7 +275,16 @@ class MotionTrackApp:
         else:
             basew=fw; baseh=min(fh,int(fw/ratio))
         return max(2,basew//2*2),max(2,baseh//2*2)
+    def _draw_progress(self, pct):
+        c=getattr(self,'progress_bar',None)
+        if not c:return
+        pct=max(0.0,min(100.0,float(pct))); w=max(2,c.winfo_width() or 260); h=max(2,c.winfo_height() or 20)
+        c.delete('all'); fw=int(round(w*pct/100.0))
+        if fw>0:c.create_rectangle(0,0,fw,h,fill='#00aeb8',outline='')
+        txt=f'{pct:.1f}%' if (self.busy or pct>=100.0) else 'Sẵn sàng'
+        c.create_text(w//2,h//2,text=txt,fill='white',font=('Segoe UI',9,'bold'))
     def export(self):
+        if self.busy: return
         if not self.path or not self.roi: messagebox.showinfo(TITLE,'Mở video rồi kéo khoanh chọn một người trước khi xuất.');return
         if self.frame is not None:
             fh,fw=self.frame.shape[:2]; _,_,rw,rh=self.roi
@@ -259,18 +293,43 @@ class MotionTrackApp:
         except ValueError: messagebox.showerror(TITLE,'Thời lượng cần là số giây.');return
         try: percentage=max(0,min(100,int(self.percent_value.get())))
         except (ValueError,tk.TclError): messagebox.showerror(TITLE,'Phần trăm phải là số nguyên từ 0 đến 100.');return
-        p=filedialog.asksaveasfilename(title='Lưu video tracking',defaultextension='.mp4',initialfile='tracking.mp4',filetypes=[('MP4','*.mp4')])
+        save_dir=self.save_dir or os.path.dirname(self.path) or '.'
+        suggested=next_output_name(save_dir,self.save_base,'.mp4')
+        p=filedialog.asksaveasfilename(title='Lưu video tracking',initialdir=save_dir,initialfile=suggested,defaultextension='.mp4',filetypes=[('MP4','*.mp4')])
         if not p:return
-        start=self.pos; roi=self.roi; covers=[dict(item) for item in self.cover_rois]; show_percent=self.show_percent.get(); percent_corner=self.percent_corner.get(); self.busy=True
-        self.status.set(f'Đang tracking, che {len(covers)} người và xuất video…')
+        self.save_dir=os.path.dirname(p) or save_dir
+        chosen_stem=os.path.splitext(os.path.basename(p))[0]
+        m=re.match(r'^(.*?)(\d+)$',chosen_stem)
+        self.save_base=(m.group(1) if (m and m.group(1)) else chosen_stem) or 'tracking'
+        self.playing=False; start=self.pos; roi=self.roi; covers=[dict(item) for item in self.cover_rois]; show_percent=self.show_percent.get(); percent_corner=self.percent_corner.get()
+        self.busy=True; self.cancel_flag=False; self.worker_done=''; self.progress_msg=''; self.progress_pct=0.0
+        self._draw_progress(0.0)
+        self.export_btn.configure(text='Hủy xuất (0%)',bg='#d9534f',command=self.cancel_export)
+        self.status.set(f'Đang chuẩn bị xuất {secs:g}s (từ vị trí hiện tại)…')
         threading.Thread(target=self._render,args=(p,start,roi,secs,covers,show_percent,percentage,percent_corner),daemon=True).start()
-        self.root.after(400,self._poll)
+        self.root.after(300,self._poll)
+    def cancel_export(self):
+        if self.busy:
+            self.cancel_flag=True; self.progress_msg='Đang hủy xuất video…'
+    def on_close(self):
+        self.playing=False; self.cancel_flag=True
+        if self.cap:
+            try:self.cap.release()
+            except:pass
+            self.cap=None
+        self.root.destroy()
     def _poll(self):
         if self.worker_done:
-            self.busy=False; self.status.set(self.worker_done); self.worker_done='';return
-        self.root.after(400,self._poll)
+            pct_done=100.0 if self.worker_done.startswith('Xuất xong:') else 0.0
+            self.busy=False; self.progress_pct=pct_done; self._draw_progress(pct_done)
+            self.export_btn.configure(text='Xuất clip',bg='#00aeb8',command=self.export)
+            self.status.set(self.worker_done); self.worker_done=''; self.progress_msg=''; return
+        self._draw_progress(self.progress_pct)
+        self.export_btn.configure(text=f'Hủy xuất ({self.progress_pct:.0f}%)')
+        if self.progress_msg: self.status.set(self.progress_msg)
+        self.root.after(300,self._poll)
     def _render(self,out,start,roi,secs,cover_rois=None,show_percent=False,percentage=75,percent_corner='Trên phải'):
-        proc=None; temp=None
+        proc=None; temp=None; cap=None
         try:
             cover_rois=cover_rois or []
             cap=cv2.VideoCapture(self.path); fps=cap.get(cv2.CAP_PROP_FPS) or 30; fw=int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)); fh=int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -287,23 +346,26 @@ class MotionTrackApp:
             try:
                 import torch
                 from ultralytics import YOLO
+                self.progress_msg='Đang nạp model AI YOLO11n…'
                 ai_device=0 if torch.cuda.is_available() else 'cpu'
                 ai_model=YOLO('yolo11n.pt')
                 ai_note='YOLO11n + BoT-SORT '+('(RTX GPU)' if ai_device==0 else '(CPU)')
-                detect_interval=1 if ai_device==0 else 3
+                detect_interval=1 if ai_device==0 else max(3,round(fps/10))
             except Exception:
                 ai_model=None
             try:
                 import imageio_ffmpeg
                 ff=imageio_ffmpeg.get_ffmpeg_exe()
             except Exception: ff='ffmpeg'
-            temp=out+'.silent.mp4'
-            cmd=[ff,'-y','-loglevel','error','-f','rawvideo','-pix_fmt','bgr24','-s',f'{ow}x{oh}','-r',str(fps),'-i','-','-an','-c:v','libx264','-preset','ultrafast','-crf','19',temp]
+            fd,temp=tempfile.mkstemp(prefix='motiontrack_',suffix='.mp4'); os.close(fd)
+            cmd=[ff,'-y','-loglevel','error','-f','rawvideo','-pix_fmt','bgr24','-s',f'{ow}x{oh}','-r',str(fps),'-i','-','-an','-c:v','libx264','-pix_fmt','yuv420p','-preset','ultrafast','-crf','19','-movflags','+faststart',temp]
             popen_opts={'stdin':subprocess.PIPE,'stderr':subprocess.PIPE}
             if os.name=='nt': popen_opts['creationflags']=getattr(subprocess,'CREATE_NO_WINDOW',0x08000000)
             proc=subprocess.Popen(cmd,**popen_opts)
-            frame=first
+            frame=first; t0=time.monotonic(); cancelled=False
             for i in range(nframes):
+                if self.cancel_flag:
+                    cancelled=True; break
                 if i:
                     ok,frame=cap.read()
                     if not ok:break
@@ -383,18 +445,37 @@ class MotionTrackApp:
                 rendered=cv2.resize(crop,(ow,oh),interpolation=cv2.INTER_AREA)
                 if show_percent:rendered=draw_percent_column(rendered,percentage,percent_corner)
                 proc.stdin.write(rendered.tobytes())
-            proc.stdin.close(); err=proc.stderr.read().decode('utf-8','replace'); code=proc.wait(); cap.release()
+                if i==0 or (i+1)%2==0 or i+1==nframes:
+                    done=i+1; elapsed=max(.001,time.monotonic()-t0); eta=int(elapsed/done*(nframes-done)); pct=done*100.0/max(1,nframes)
+                    eta_txt=f'{eta//60}p{eta%60:02d}s' if eta>=60 else f'{eta}s'
+                    self.progress_pct=pct
+                    self.progress_msg=f'Đang xuất: {done}/{nframes} khung ({pct:.1f}%) | còn ~{eta_txt}…'
+            if cancelled:
+                try: proc.stdin.close()
+                except: pass
+                if proc.poll() is None:
+                    proc.terminate()
+                    try: proc.wait(timeout=5)
+                    except Exception: proc.kill(); proc.wait()
+                self.worker_done='Đã hủy xuất video.'
+                return
+            proc.stdin.close(); err=proc.stderr.read().decode('utf-8','replace'); code=proc.wait()
             if code:raise RuntimeError(err[-500:] or 'FFmpeg xuất video lỗi.')
+            self.progress_pct=99.0; self.progress_msg='Đang ghép âm thanh và hoàn tất file MP4…'
             # Restore original audio from the same start position, when the source has audio.
-            mux=[ff,'-y','-loglevel','error','-i',temp,'-ss',f'{start/fps:.4f}','-i',self.path,'-map','0:v:0','-map','1:a:0?','-c:v','copy','-c:a','aac','-shortest',out]
+            mux=[ff,'-y','-loglevel','error','-i',temp,'-ss',f'{start/fps:.4f}','-i',self.path,'-map','0:v:0','-map','1:a:0?','-c:v','copy','-c:a','aac','-movflags','+faststart','-shortest',out]
             m=subprocess.run(mux,capture_output=True,text=True)
-            if m.returncode:os.replace(temp,out)
+            if m.returncode:shutil.move(temp,out)
             else:os.remove(temp)
+            self.progress_pct=100.0
             self.worker_done='Xuất xong: '+out+' | '+ai_note+f' | đã loại {len(cover_tracks)} vùng khỏi AI'
         except Exception as e:
             if proc and proc.poll() is None:proc.kill()
             self.worker_done='Lỗi xuất video: '+str(e)
         finally:
+            if cap is not None:
+                try:cap.release()
+                except:pass
             if temp and os.path.exists(temp):
                 try:os.remove(temp)
                 except:pass
